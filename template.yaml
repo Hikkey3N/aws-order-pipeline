@@ -1,0 +1,170 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  AWS Event-Driven Order Processing Pipeline
+  Serverless order pipeline using Lambda (Java 21), SQS, DynamoDB, and SNS.
+
+Globals:
+  Function:
+    Runtime: java21
+    Timeout: 30
+    MemorySize: 512
+    Architectures: [x86_64]
+    Environment:
+      Variables:
+        ORDERS_TABLE: !Ref OrdersTable
+        ORDERS_QUEUE_URL: !Ref OrdersQueue
+        SNS_TOPIC_ARN: !Ref OrderNotificationsTopic
+        LOG_LEVEL: INFO
+
+Parameters:
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+  NotificationEmail:
+    Type: String
+    Default: your-email@example.com
+    Description: Email address to receive order status notifications
+
+Resources:
+
+  # ─── DynamoDB ──────────────────────────────────────────────────────────────
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "orders-${Stage}"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: orderId
+          AttributeType: S
+        - AttributeName: customerId
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: orderId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: customerId-createdAt-index
+          KeySchema:
+            - AttributeName: customerId
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # ─── SQS Queues ────────────────────────────────────────────────────────────
+  OrdersDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "orders-dlq-${Stage}"
+      MessageRetentionPeriod: 1209600  # 14 days
+
+  OrdersQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "orders-queue-${Stage}"
+      VisibilityTimeout: 90  # must be >= Lambda timeout * 6
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt OrdersDeadLetterQueue.Arn
+        maxReceiveCount: 3  # retry 3 times before sending to DLQ
+
+  # ─── SNS ───────────────────────────────────────────────────────────────────
+  OrderNotificationsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "order-notifications-${Stage}"
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref NotificationEmail
+
+  # ─── API Gateway ───────────────────────────────────────────────────────────
+  OrdersApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: !Ref Stage
+      Cors:
+        AllowMethods: "'GET,POST,OPTIONS'"
+        AllowHeaders: "'Content-Type'"
+        AllowOrigin: "'*'"
+
+  # ─── Lambda: Submit Order ──────────────────────────────────────────────────
+  SubmitOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: com.orderpipeline.handler.SubmitOrderHandler::handleRequest
+      Description: Validates and queues a new customer order
+      Policies:
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt OrdersQueue.QueueName
+      Events:
+        SubmitOrder:
+          Type: Api
+          Properties:
+            RestApiId: !Ref OrdersApi
+            Path: /orders
+            Method: POST
+    Metadata:
+      BuildMethod: maven
+
+  # ─── Lambda: Process Order ─────────────────────────────────────────────────
+  ProcessOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: com.orderpipeline.handler.ProcessOrderHandler::handleRequest
+      Description: Processes queued orders, persists to DynamoDB, sends SNS notification
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref OrdersTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt OrderNotificationsTopic.TopicName
+        - SQSPollerPolicy:
+            QueueName: !GetAtt OrdersQueue.QueueName
+      Events:
+        SQSTrigger:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt OrdersQueue.Arn
+            BatchSize: 5
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+    Metadata:
+      BuildMethod: maven
+
+  # ─── Lambda: Get Order Status ──────────────────────────────────────────────
+  GetOrderStatusFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: com.orderpipeline.handler.GetOrderStatusHandler::handleRequest
+      Description: Retrieves current order status and details
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref OrdersTable
+      Events:
+        GetOrder:
+          Type: Api
+          Properties:
+            RestApiId: !Ref OrdersApi
+            Path: /orders/{orderId}
+            Method: GET
+    Metadata:
+      BuildMethod: maven
+
+Outputs:
+  ApiUrl:
+    Description: Order Pipeline API URL
+    Value: !Sub "https://${OrdersApi}.execute-api.${AWS::Region}.amazonaws.com/${Stage}"
+  OrdersQueueUrl:
+    Description: SQS queue URL
+    Value: !Ref OrdersQueue
+  DeadLetterQueueUrl:
+    Description: DLQ URL — inspect failed messages here
+    Value: !Ref OrdersDeadLetterQueue
+  OrdersTableName:
+    Description: DynamoDB table name
+    Value: !Ref OrdersTable
+  SnsTopicArn:
+    Description: SNS topic ARN for order notifications
+    Value: !Ref OrderNotificationsTopic
